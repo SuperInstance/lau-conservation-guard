@@ -31,7 +31,8 @@ mod opmap_serde {
         string_map
             .into_iter()
             .map(|(k, v)| {
-                let op: OperationType = serde_json::from_str(&k).map_err(serde::de::Error::custom)?;
+                let op: OperationType =
+                    serde_json::from_str(&k).map_err(serde::de::Error::custom)?;
                 Ok((op, v))
             })
             .collect()
@@ -114,7 +115,11 @@ impl ConservationReport {
         lines.push(format!("Wasted:     {:.2}", self.total_wasted));
         lines.push(format!(
             "Verified:   {}",
-            if self.conservation_verified { "✓" } else { "✗" }
+            if self.conservation_verified {
+                "✓"
+            } else {
+                "✗"
+            }
         ));
 
         if !self.by_room.is_empty() {
@@ -389,12 +394,7 @@ mod tests {
     fn test_spend_basic() {
         let mut guard = ConservationGuard::new(100.0);
         let receipt = guard
-            .spend(
-                OperationType::TextResponse(10),
-                "room-1",
-                "gpt-4",
-                5.0,
-            )
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
             .unwrap();
         assert_eq!(guard.spent, 5.0);
         assert_eq!(guard.remaining(), 95.0);
@@ -422,12 +422,7 @@ mod tests {
     fn test_refund() {
         let mut guard = ConservationGuard::new(100.0);
         let receipt = guard
-            .spend(
-                OperationType::TextResponse(10),
-                "room-1",
-                "gpt-4",
-                5.0,
-            )
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
             .unwrap();
         assert_eq!(guard.spent, 5.0);
         guard.refund(receipt);
@@ -439,14 +434,18 @@ mod tests {
     fn test_can_afford_positive() {
         let mut guard = ConservationGuard::new(100.0);
         assert!(guard.can_afford(50.0, "room-1", 0));
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 50.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 50.0)
+            .unwrap();
         assert!(guard.can_afford(50.0, "room-1", 0));
     }
 
     #[test]
     fn test_can_afford_negative_too_expensive() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 90.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 90.0)
+            .unwrap();
         assert!(!guard.can_afford(20.0, "room-1", 0));
     }
 
@@ -460,7 +459,9 @@ mod tests {
     fn test_can_afford_autonomy_limit() {
         let mut guard = ConservationGuard::new(100.0);
         guard.set_autonomy_limit(1, 10.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
         // Room already has 5.0 spent, trying to add 6.0 would exceed 10.0 limit
         assert!(!guard.can_afford(6.0, "room-1", 1));
         // But 5.0 is fine
@@ -478,7 +479,9 @@ mod tests {
     fn test_remaining() {
         let mut guard = ConservationGuard::new(100.0);
         assert_eq!(guard.remaining(), 100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0)
+            .unwrap();
         assert_eq!(guard.remaining(), 70.0);
     }
 
@@ -486,7 +489,9 @@ mod tests {
     fn test_remaining_with_waste() {
         let mut guard = ConservationGuard::new(100.0);
         guard.wasted = 10.0;
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0)
+            .unwrap();
         assert_eq!(guard.remaining(), 60.0);
     }
 
@@ -499,7 +504,9 @@ mod tests {
     #[test]
     fn test_verify_conservation_after_spend() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0)
+            .unwrap();
         assert!(guard.verify_conservation());
     }
 
@@ -507,16 +514,24 @@ mod tests {
     fn test_verify_conservation_with_waste() {
         let mut guard = ConservationGuard::new(100.0);
         guard.wasted = 10.0;
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0)
+            .unwrap();
         assert!(guard.verify_conservation());
     }
 
     #[test]
     fn test_room_budget() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
-        guard.spend(OperationType::CodeGeneration(20), "room-1", "gpt-4", 10.0).unwrap();
-        guard.spend(OperationType::TextResponse(10), "room-2", "gpt-4", 3.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
+        guard
+            .spend(OperationType::CodeGeneration(20), "room-1", "gpt-4", 10.0)
+            .unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-2", "gpt-4", 3.0)
+            .unwrap();
         assert_eq!(guard.room_budget("room-1"), 15.0);
         assert_eq!(guard.room_budget("room-2"), 3.0);
         assert_eq!(guard.room_budget("room-3"), 0.0);
@@ -525,9 +540,15 @@ mod tests {
     #[test]
     fn test_model_cost() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
-        guard.spend(OperationType::TextResponse(10), "room-2", "gpt-4", 10.0).unwrap();
-        guard.spend(OperationType::TextResponse(10), "room-3", "claude", 3.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-2", "gpt-4", 10.0)
+            .unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-3", "claude", 3.0)
+            .unwrap();
         assert_eq!(guard.model_cost("gpt-4"), 15.0);
         assert_eq!(guard.model_cost("claude"), 3.0);
         assert_eq!(guard.model_cost("llama"), 0.0);
@@ -536,8 +557,12 @@ mod tests {
     #[test]
     fn test_report() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
-        guard.spend(OperationType::CodeGeneration(20), "room-2", "claude", 10.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
+        guard
+            .spend(OperationType::CodeGeneration(20), "room-2", "claude", 10.0)
+            .unwrap();
 
         let report = guard.report();
         assert_eq!(report.total_budget, 100.0);
@@ -551,7 +576,9 @@ mod tests {
     #[test]
     fn test_report_render() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
         let report = guard.report();
         let rendered = report.render();
         assert!(rendered.contains("Conservation Report"));
@@ -684,12 +711,7 @@ mod tests {
     fn test_receipt_serde_roundtrip() {
         let mut guard = ConservationGuard::new(100.0);
         let receipt = guard
-            .spend(
-                OperationType::TextResponse(10),
-                "room-1",
-                "gpt-4",
-                5.0,
-            )
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
             .unwrap();
         let json = serde_json::to_string(&receipt).unwrap();
         let de: ConservationReceipt = serde_json::from_str(&json).unwrap();
@@ -699,7 +721,9 @@ mod tests {
     #[test]
     fn test_guard_serde_roundtrip() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
         guard.set_autonomy_limit(1, 50.0);
         let json = serde_json::to_string(&guard).unwrap();
         let de: ConservationGuard = serde_json::from_str(&json).unwrap();
@@ -709,7 +733,9 @@ mod tests {
     #[test]
     fn test_report_serde_roundtrip() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
         let report = guard.report();
         let json = serde_json::to_string(&report).unwrap();
         let de: ConservationReport = serde_json::from_str(&json).unwrap();
@@ -737,8 +763,12 @@ mod tests {
     #[test]
     fn test_multiple_spends_same_room() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
-        guard.spend(OperationType::CodeGeneration(20), "room-1", "gpt-4", 10.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
+        guard
+            .spend(OperationType::CodeGeneration(20), "room-1", "gpt-4", 10.0)
+            .unwrap();
         assert_eq!(guard.room_budget("room-1"), 15.0);
         assert_eq!(guard.spent, 15.0);
     }
@@ -764,7 +794,9 @@ mod tests {
     #[test]
     fn test_refund_clean_removes_entry() {
         let mut guard = ConservationGuard::new(100.0);
-        let receipt = guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
+        let receipt = guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
         assert!(guard.per_room.contains_key("room-1"));
         guard.refund(receipt);
         assert!(!guard.per_room.contains_key("room-1"));
@@ -774,8 +806,12 @@ mod tests {
     #[test]
     fn test_report_top_spenders() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0).unwrap();
-        guard.spend(OperationType::TextResponse(10), "room-2", "claude", 20.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0)
+            .unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-2", "claude", 20.0)
+            .unwrap();
         let report = guard.report();
         // Top spenders should be sorted descending
         assert!(report.top_spenders[0].1 >= report.top_spenders[1].1);
@@ -784,8 +820,12 @@ mod tests {
     #[test]
     fn test_receipt_has_id() {
         let mut guard = ConservationGuard::new(100.0);
-        let r1 = guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
-        let r2 = guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
+        let r1 = guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
+        let r2 = guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
         assert_ne!(r1.id, r2.id);
         assert!(r1.id.starts_with("cr-"));
     }
@@ -793,9 +833,15 @@ mod tests {
     #[test]
     fn test_per_operation_tracking() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
-        guard.spend(OperationType::TextResponse(10), "room-2", "gpt-4", 10.0).unwrap();
-        guard.spend(OperationType::CodeGeneration(20), "room-1", "gpt-4", 15.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-2", "gpt-4", 10.0)
+            .unwrap();
+        guard
+            .spend(OperationType::CodeGeneration(20), "room-1", "gpt-4", 15.0)
+            .unwrap();
 
         let text_key = OperationType::TextResponse(10);
         let code_key = OperationType::CodeGeneration(20);
