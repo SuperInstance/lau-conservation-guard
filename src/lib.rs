@@ -31,11 +31,22 @@ mod opmap_serde {
         string_map
             .into_iter()
             .map(|(k, v)| {
-                let op: OperationType = serde_json::from_str(&k).map_err(serde::de::Error::custom)?;
+                let op: OperationType =
+                    serde_json::from_str(&k).map_err(serde::de::Error::custom)?;
                 Ok((op, v))
             })
             .collect()
     }
+}
+
+/// A finite number, zero or more.
+fn amount(x: f64) -> bool {
+    x.is_finite() && x >= 0.0
+}
+
+/// False when either side is NaN.
+fn fits(cost: f64, room: f64) -> bool {
+    cost <= room
 }
 
 static RECEIPT_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -114,7 +125,11 @@ impl ConservationReport {
         lines.push(format!("Wasted:     {:.2}", self.total_wasted));
         lines.push(format!(
             "Verified:   {}",
-            if self.conservation_verified { "✓" } else { "✗" }
+            if self.conservation_verified {
+                "✓"
+            } else {
+                "✗"
+            }
         ));
 
         if !self.by_room.is_empty() {
@@ -174,20 +189,35 @@ impl GracefulDegradation {
     }
 
     /// Determine if an operation should be allowed given its cost and remaining budget.
+    /// Whether an operation of this cost may run. Nothing that does not fit
+    /// in `remaining` is allowed. `CriticalOnly` needs to know the operation,
+    /// so this answers false for it: use [`Self::allows_operation`].
     pub fn should_allow(&self, cost: f64, remaining: f64) -> bool {
+        if !amount(cost) || !fits(cost, remaining) {
+            return false;
+        }
         match &self.strategy {
-            DegradationStrategy::RejectNew => false,
             DegradationStrategy::CheapOnly { threshold } => cost <= *threshold,
+            _ => false,
+        }
+    }
+
+    /// Like [`Self::should_allow`], but knows the operation. `CriticalOnly`
+    /// allows provenance commits and deadband checks that fit.
+    pub fn allows_operation(&self, op: &OperationType, cost: f64, remaining: f64) -> bool {
+        match self.strategy {
             DegradationStrategy::CriticalOnly => {
-                // Allow if remaining can cover it (for critical ops the caller decides criticality)
-                cost <= remaining
+                matches!(
+                    op,
+                    OperationType::ProvenanceCommit | OperationType::DeadbandCheck
+                ) && amount(cost)
+                    && fits(cost, remaining)
             }
-            DegradationStrategy::EmergencyStop => false,
+            _ => self.should_allow(cost, remaining),
         }
     }
 }
 
-/// THE conservation guard. Tracks, verifies, and enforces budgets.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConservationGuard {
     pub budget: f64,
@@ -198,12 +228,18 @@ pub struct ConservationGuard {
     #[serde(with = "opmap_serde")]
     pub per_operation: HashMap<OperationType, f64>,
     pub autonomy_limits: HashMap<u32, f64>,
+    /// Receipts that were issued and not yet refunded, by id.
+    #[serde(default)]
+    open: HashMap<String, ConservationReceipt>,
 }
 
 impl ConservationGuard {
     /// Create a new guard with the given total budget.
+    /// A budget that is not a finite number of zero or more is taken as zero.
     pub fn new(budget: f64) -> Self {
+        let budget = if amount(budget) { budget } else { 0.0 };
         Self {
+            open: HashMap::new(),
             budget,
             spent: 0.0,
             wasted: 0.0,
@@ -215,26 +251,26 @@ impl ConservationGuard {
     }
 
     /// Check if an operation can be afforded given cost, room, and autonomy level.
+    /// False for a cost that is negative, NaN or infinite.
     pub fn can_afford(&self, cost: f64, room: &str, autonomy_level: u32) -> bool {
-        if cost <= 0.0 {
-            return true;
-        }
-        let remaining = self.remaining();
-        if cost > remaining {
+        if !amount(cost) {
             return false;
         }
-        // Check autonomy limit
+        if cost == 0.0 {
+            return true;
+        }
+        if !fits(cost, self.remaining()) {
+            return false;
+        }
         if let Some(&limit) = self.autonomy_limits.get(&autonomy_level) {
             let room_spent = self.per_room.get(room).copied().unwrap_or(0.0);
-            // The room's total can't exceed the autonomy limit for this level
-            if room_spent + cost > limit {
+            if !fits(room_spent + cost, limit) {
                 return false;
             }
         }
         true
     }
 
-    /// Spend conservation units on an operation. Returns a receipt on success.
     pub fn spend(
         &mut self,
         op: OperationType,
@@ -242,10 +278,10 @@ impl ConservationGuard {
         model: &str,
         cost: f64,
     ) -> Result<ConservationReceipt, String> {
-        if cost < 0.0 {
-            return Err("Cost cannot be negative".to_string());
+        if !amount(cost) {
+            return Err("Cost must be a finite number, zero or more".to_string());
         }
-        if cost > self.remaining() {
+        if !fits(cost, self.remaining()) {
             return Err(format!(
                 "Insufficient budget: need {:.2}, have {:.2}",
                 cost,
@@ -253,8 +289,15 @@ impl ConservationGuard {
             ));
         }
 
+        // Skip ids already open in a ledger loaded from an earlier run.
+        let id = loop {
+            let id = format!("cr-{}", RECEIPT_COUNTER.fetch_add(1, Ordering::Relaxed));
+            if !self.open.contains_key(&id) {
+                break id;
+            }
+        };
         let receipt = ConservationReceipt {
-            id: format!("cr-{}", RECEIPT_COUNTER.fetch_add(1, Ordering::Relaxed)),
+            id,
             operation: op.clone(),
             room: room.to_string(),
             model: model.to_string(),
@@ -271,11 +314,18 @@ impl ConservationGuard {
         *self.per_model.entry(model.to_string()).or_insert(0.0) += cost;
         *self.per_operation.entry(op).or_insert(0.0) += cost;
 
+        self.open.insert(receipt.id.clone(), receipt.clone());
         Ok(receipt)
     }
 
     /// Refund a previously spent receipt, returning unused budget.
-    pub fn refund(&mut self, receipt: ConservationReceipt) {
+    /// Reverses a spend. Returns false, and changes nothing, unless this
+    /// ledger issued exactly this receipt and has not refunded it before.
+    pub fn refund(&mut self, receipt: ConservationReceipt) -> bool {
+        if self.open.get(&receipt.id) != Some(&receipt) {
+            return false;
+        }
+        self.open.remove(&receipt.id);
         self.spent -= receipt.cost;
         if let Some(room_total) = self.per_room.get_mut(&receipt.room) {
             *room_total -= receipt.cost;
@@ -295,6 +345,7 @@ impl ConservationGuard {
                 self.per_operation.remove(&receipt.operation);
             }
         }
+        true
     }
 
     /// Remaining budget.
@@ -303,12 +354,31 @@ impl ConservationGuard {
     }
 
     /// Verify conservation: total_in == total_spent + total_remaining + total_wasted.
+    /// Checks the books: every amount is finite and not negative, spending
+    /// and waste fit the budget, and the room, model and operation totals
+    /// each add up to `spent` (to within rounding).
     pub fn verify_conservation(&self) -> bool {
-        let total = self.spent + self.remaining() + self.wasted;
-        (total - self.budget).abs() < f64::EPSILON
+        let slack = 1e-9 * self.budget.abs().max(1.0);
+        let same = |m: &mut dyn Iterator<Item = &f64>| {
+            let mut sum = 0.0;
+            for &v in m {
+                if !amount(v) {
+                    return false;
+                }
+                sum += v;
+            }
+            (sum - self.spent).abs() <= slack
+        };
+        amount(self.budget)
+            && self.spent.is_finite()
+            && self.spent >= -slack
+            && amount(self.wasted)
+            && self.spent + self.wasted <= self.budget + slack
+            && same(&mut self.per_room.values())
+            && same(&mut self.per_model.values())
+            && same(&mut self.per_operation.values())
     }
 
-    /// Get total spent in a room.
     pub fn room_budget(&self, room: &str) -> f64 {
         self.per_room.get(room).copied().unwrap_or(0.0)
     }
@@ -331,27 +401,24 @@ impl ConservationGuard {
         spenders.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         spenders.truncate(10);
 
-        let by_operation: HashMap<String, f64> = self
-            .per_operation
-            .iter()
-            .map(|(op, cost)| {
-                let name = match op {
-                    OperationType::TextResponse(_) => "TextResponse".to_string(),
-                    OperationType::CodeGeneration(_) => "CodeGeneration".to_string(),
-                    OperationType::ToolExecution(_) => "ToolExecution".to_string(),
-                    OperationType::PhoneAFriend(_) => "PhoneAFriend".to_string(),
-                    OperationType::ProvenanceCommit => "ProvenanceCommit".to_string(),
-                    OperationType::CorrelationScan => "CorrelationScan".to_string(),
-                    OperationType::EnsignWake => "EnsignWake".to_string(),
-                    OperationType::EnsignTick => "EnsignTick".to_string(),
-                    OperationType::DeadbandCheck => "DeadbandCheck".to_string(),
-                    OperationType::RoomRouting => "RoomRouting".to_string(),
-                    OperationType::TileCreate => "TileCreate".to_string(),
-                    OperationType::TileQuery => "TileQuery".to_string(),
-                };
-                (name, *cost)
-            })
-            .collect();
+        let mut by_operation: HashMap<String, f64> = HashMap::new();
+        for (op, cost) in &self.per_operation {
+            let name = match op {
+                OperationType::TextResponse(_) => "TextResponse".to_string(),
+                OperationType::CodeGeneration(_) => "CodeGeneration".to_string(),
+                OperationType::ToolExecution(_) => "ToolExecution".to_string(),
+                OperationType::PhoneAFriend(_) => "PhoneAFriend".to_string(),
+                OperationType::ProvenanceCommit => "ProvenanceCommit".to_string(),
+                OperationType::CorrelationScan => "CorrelationScan".to_string(),
+                OperationType::EnsignWake => "EnsignWake".to_string(),
+                OperationType::EnsignTick => "EnsignTick".to_string(),
+                OperationType::DeadbandCheck => "DeadbandCheck".to_string(),
+                OperationType::RoomRouting => "RoomRouting".to_string(),
+                OperationType::TileCreate => "TileCreate".to_string(),
+                OperationType::TileQuery => "TileQuery".to_string(),
+            };
+            *by_operation.entry(name).or_insert(0.0) += cost;
+        }
 
         ConservationReport {
             total_budget: self.budget,
@@ -368,7 +435,12 @@ impl ConservationGuard {
 
     /// Set the maximum budget for a given autonomy level.
     pub fn set_autonomy_limit(&mut self, level: u32, max_budget: f64) {
-        self.autonomy_limits.insert(level, max_budget);
+        if max_budget == f64::INFINITY {
+            self.autonomy_limits.remove(&level);
+        } else {
+            // NaN or a negative limit allows nothing.
+            self.autonomy_limits.insert(level, max_budget.max(0.0));
+        }
     }
 }
 
@@ -389,12 +461,7 @@ mod tests {
     fn test_spend_basic() {
         let mut guard = ConservationGuard::new(100.0);
         let receipt = guard
-            .spend(
-                OperationType::TextResponse(10),
-                "room-1",
-                "gpt-4",
-                5.0,
-            )
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
             .unwrap();
         assert_eq!(guard.spent, 5.0);
         assert_eq!(guard.remaining(), 95.0);
@@ -422,12 +489,7 @@ mod tests {
     fn test_refund() {
         let mut guard = ConservationGuard::new(100.0);
         let receipt = guard
-            .spend(
-                OperationType::TextResponse(10),
-                "room-1",
-                "gpt-4",
-                5.0,
-            )
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
             .unwrap();
         assert_eq!(guard.spent, 5.0);
         guard.refund(receipt);
@@ -439,14 +501,18 @@ mod tests {
     fn test_can_afford_positive() {
         let mut guard = ConservationGuard::new(100.0);
         assert!(guard.can_afford(50.0, "room-1", 0));
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 50.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 50.0)
+            .unwrap();
         assert!(guard.can_afford(50.0, "room-1", 0));
     }
 
     #[test]
     fn test_can_afford_negative_too_expensive() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 90.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 90.0)
+            .unwrap();
         assert!(!guard.can_afford(20.0, "room-1", 0));
     }
 
@@ -460,7 +526,9 @@ mod tests {
     fn test_can_afford_autonomy_limit() {
         let mut guard = ConservationGuard::new(100.0);
         guard.set_autonomy_limit(1, 10.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
         // Room already has 5.0 spent, trying to add 6.0 would exceed 10.0 limit
         assert!(!guard.can_afford(6.0, "room-1", 1));
         // But 5.0 is fine
@@ -478,7 +546,9 @@ mod tests {
     fn test_remaining() {
         let mut guard = ConservationGuard::new(100.0);
         assert_eq!(guard.remaining(), 100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0)
+            .unwrap();
         assert_eq!(guard.remaining(), 70.0);
     }
 
@@ -486,7 +556,9 @@ mod tests {
     fn test_remaining_with_waste() {
         let mut guard = ConservationGuard::new(100.0);
         guard.wasted = 10.0;
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0)
+            .unwrap();
         assert_eq!(guard.remaining(), 60.0);
     }
 
@@ -499,7 +571,9 @@ mod tests {
     #[test]
     fn test_verify_conservation_after_spend() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0)
+            .unwrap();
         assert!(guard.verify_conservation());
     }
 
@@ -507,16 +581,24 @@ mod tests {
     fn test_verify_conservation_with_waste() {
         let mut guard = ConservationGuard::new(100.0);
         guard.wasted = 10.0;
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0)
+            .unwrap();
         assert!(guard.verify_conservation());
     }
 
     #[test]
     fn test_room_budget() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
-        guard.spend(OperationType::CodeGeneration(20), "room-1", "gpt-4", 10.0).unwrap();
-        guard.spend(OperationType::TextResponse(10), "room-2", "gpt-4", 3.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
+        guard
+            .spend(OperationType::CodeGeneration(20), "room-1", "gpt-4", 10.0)
+            .unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-2", "gpt-4", 3.0)
+            .unwrap();
         assert_eq!(guard.room_budget("room-1"), 15.0);
         assert_eq!(guard.room_budget("room-2"), 3.0);
         assert_eq!(guard.room_budget("room-3"), 0.0);
@@ -525,9 +607,15 @@ mod tests {
     #[test]
     fn test_model_cost() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
-        guard.spend(OperationType::TextResponse(10), "room-2", "gpt-4", 10.0).unwrap();
-        guard.spend(OperationType::TextResponse(10), "room-3", "claude", 3.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-2", "gpt-4", 10.0)
+            .unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-3", "claude", 3.0)
+            .unwrap();
         assert_eq!(guard.model_cost("gpt-4"), 15.0);
         assert_eq!(guard.model_cost("claude"), 3.0);
         assert_eq!(guard.model_cost("llama"), 0.0);
@@ -536,8 +624,12 @@ mod tests {
     #[test]
     fn test_report() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
-        guard.spend(OperationType::CodeGeneration(20), "room-2", "claude", 10.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
+        guard
+            .spend(OperationType::CodeGeneration(20), "room-2", "claude", 10.0)
+            .unwrap();
 
         let report = guard.report();
         assert_eq!(report.total_budget, 100.0);
@@ -551,7 +643,9 @@ mod tests {
     #[test]
     fn test_report_render() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
         let report = guard.report();
         let rendered = report.render();
         assert!(rendered.contains("Conservation Report"));
@@ -655,7 +749,9 @@ mod tests {
     #[test]
     fn test_degradation_critical_only_within_remaining() {
         let dg = GracefulDegradation::new(DegradationStrategy::CriticalOnly);
-        assert!(dg.should_allow(5.0, 10.0));
+        // A cost alone does not say the operation is critical.
+        assert!(!dg.should_allow(5.0, 10.0));
+        assert!(dg.allows_operation(&OperationType::DeadbandCheck, 5.0, 10.0));
     }
 
     #[test]
@@ -684,12 +780,7 @@ mod tests {
     fn test_receipt_serde_roundtrip() {
         let mut guard = ConservationGuard::new(100.0);
         let receipt = guard
-            .spend(
-                OperationType::TextResponse(10),
-                "room-1",
-                "gpt-4",
-                5.0,
-            )
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
             .unwrap();
         let json = serde_json::to_string(&receipt).unwrap();
         let de: ConservationReceipt = serde_json::from_str(&json).unwrap();
@@ -699,7 +790,9 @@ mod tests {
     #[test]
     fn test_guard_serde_roundtrip() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
         guard.set_autonomy_limit(1, 50.0);
         let json = serde_json::to_string(&guard).unwrap();
         let de: ConservationGuard = serde_json::from_str(&json).unwrap();
@@ -709,7 +802,9 @@ mod tests {
     #[test]
     fn test_report_serde_roundtrip() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
         let report = guard.report();
         let json = serde_json::to_string(&report).unwrap();
         let de: ConservationReport = serde_json::from_str(&json).unwrap();
@@ -737,8 +832,12 @@ mod tests {
     #[test]
     fn test_multiple_spends_same_room() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
-        guard.spend(OperationType::CodeGeneration(20), "room-1", "gpt-4", 10.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
+        guard
+            .spend(OperationType::CodeGeneration(20), "room-1", "gpt-4", 10.0)
+            .unwrap();
         assert_eq!(guard.room_budget("room-1"), 15.0);
         assert_eq!(guard.spent, 15.0);
     }
@@ -764,7 +863,9 @@ mod tests {
     #[test]
     fn test_refund_clean_removes_entry() {
         let mut guard = ConservationGuard::new(100.0);
-        let receipt = guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
+        let receipt = guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
         assert!(guard.per_room.contains_key("room-1"));
         guard.refund(receipt);
         assert!(!guard.per_room.contains_key("room-1"));
@@ -774,8 +875,12 @@ mod tests {
     #[test]
     fn test_report_top_spenders() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0).unwrap();
-        guard.spend(OperationType::TextResponse(10), "room-2", "claude", 20.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 30.0)
+            .unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-2", "claude", 20.0)
+            .unwrap();
         let report = guard.report();
         // Top spenders should be sorted descending
         assert!(report.top_spenders[0].1 >= report.top_spenders[1].1);
@@ -784,8 +889,12 @@ mod tests {
     #[test]
     fn test_receipt_has_id() {
         let mut guard = ConservationGuard::new(100.0);
-        let r1 = guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
-        let r2 = guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
+        let r1 = guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
+        let r2 = guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
         assert_ne!(r1.id, r2.id);
         assert!(r1.id.starts_with("cr-"));
     }
@@ -793,9 +902,15 @@ mod tests {
     #[test]
     fn test_per_operation_tracking() {
         let mut guard = ConservationGuard::new(100.0);
-        guard.spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0).unwrap();
-        guard.spend(OperationType::TextResponse(10), "room-2", "gpt-4", 10.0).unwrap();
-        guard.spend(OperationType::CodeGeneration(20), "room-1", "gpt-4", 15.0).unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-1", "gpt-4", 5.0)
+            .unwrap();
+        guard
+            .spend(OperationType::TextResponse(10), "room-2", "gpt-4", 10.0)
+            .unwrap();
+        guard
+            .spend(OperationType::CodeGeneration(20), "room-1", "gpt-4", 15.0)
+            .unwrap();
 
         let text_key = OperationType::TextResponse(10);
         let code_key = OperationType::CodeGeneration(20);

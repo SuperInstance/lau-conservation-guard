@@ -1,6 +1,6 @@
 # lau-conservation-guard
 
-**Budget enforcement layer for the LAU construct — tracks, verifies, and enforces conservation units across rooms, models, and operation types.**
+**An in-memory spend and refund ledger against a fixed budget, with totals per room, model and operation type, for the LAU construct.**
 
 A lightweight Rust library that treats every AI operation (text responses, code generation, tool calls, etc.) as a metered expense against a global budget. It provides receipt-based accounting, per-room and per-model cost breakdowns, autonomy-level limits, and graceful degradation strategies for when budgets run low.
 
@@ -17,8 +17,8 @@ In a multi-agent system where every action costs energy (compute, API tokens, la
 `lau-conservation-guard` answers all three. It's a ledger that:
 
 - **Tracks** every spend with a receipt (room, model, operation type, cost, timestamp)
-- **Verifies** that `budget == spent + remaining + wasted` at all times
-- **Enforces** per-room and per-autonomy-level spending caps
+- **Checks** its books with `verify_conservation()`
+- **Enforces** the total budget in `spend()`, and answers per-autonomy-level room caps in `can_afford()` (`spend()` takes no level, so ask first)
 - **Degrades gracefully** when budget runs low (reject new, cheap-only, critical-only, or emergency stop)
 
 ---
@@ -27,11 +27,11 @@ In a multi-agent system where every action costs energy (compute, API tokens, la
 
 The guard maintains an invariant:
 
-```
+```text
 budget = spent + remaining + wasted
 ```
 
-Every spend decrements `remaining` and increments `spent`. Every refund reverses it. Waste is a separate bucket for overhead that can't be reclaimed. At any point, calling `verify_conservation()` confirms the invariant holds.
+Every spend decrements `remaining` and increments `spent`. Every refund reverses it. Waste is a separate bucket for overhead that can't be reclaimed. At any point, `verify_conservation()` checks that the amounts are sane and that the room, model and operation totals each add up to `spent`.
 
 On top of this, **autonomy levels** let you set spending caps per privilege tier — e.g., a level-1 agent can only spend 10 units in a given room, while a level-5 agent has no cap.
 
@@ -41,7 +41,7 @@ On top of this, **autonomy levels** let you set spending caps per privilege tier
 
 ```toml
 [dependencies]
-lau-conservation-guard = "0.1"
+lau-conservation-guard = "0.2"
 ```
 
 Or:
@@ -60,7 +60,7 @@ cargo add lau-conservation-guard
 ## Quick Start
 
 ```rust
-use lau_conservation_engine::{
+use lau_conservation_guard::{
     ConservationGuard, OperationType, GracefulDegradation, DegradationStrategy,
 };
 
@@ -109,7 +109,7 @@ fn main() {
 
 The central budget tracker.
 
-```rust
+```rust,ignore
 pub struct ConservationGuard {
     pub budget: f64,
     pub spent: f64,
@@ -127,8 +127,8 @@ pub struct ConservationGuard {
 | `remaining()` | `f64` | `budget − spent − wasted` |
 | `can_afford(cost, room, autonomy_level)` | `bool` | Check if an operation fits within remaining budget AND room-level autonomy cap |
 | `spend(op, room, model, cost)` | `Result<ConservationReceipt, String>` | Deduct budget, generate a receipt, track by room/model/operation |
-| `refund(receipt)` | `()` | Reverse a spend using its receipt |
-| `verify_conservation()` | `bool` | Confirm `budget == spent + remaining + wasted` |
+| `refund(receipt)` | `bool` | Reverse a spend, once, for a receipt this ledger issued; otherwise `false` |
+| `verify_conservation()` | `bool` | Check that amounts are finite, fit the budget and that each breakdown adds up to `spent` |
 | `room_budget(room)` | `f64` | Total spent in a specific room |
 | `model_cost(model)` | `f64` | Total cost attributed to a model |
 | `report()` | `ConservationReport` | Full breakdown (by room, model, operation, top spenders) |
@@ -159,7 +159,7 @@ Each variant implements `base_cost()`, and the token/cost-bearing variants pass 
 
 Proof of spend, used for refunds.
 
-```rust
+```rust,ignore
 pub struct ConservationReceipt {
     pub id: String,           // e.g., "cr-42"
     pub operation: OperationType,
@@ -177,7 +177,7 @@ Receipts are auto-incremented via a global atomic counter (`cr-1`, `cr-2`, ...).
 
 Full budget snapshot.
 
-```rust
+```rust,ignore
 pub struct ConservationReport {
     pub total_budget: f64,
     pub total_spent: f64,
@@ -199,18 +199,20 @@ pub struct ConservationReport {
 
 Controls what happens when budget runs low.
 
-```rust
+```rust,ignore
 pub enum DegradationStrategy {
     RejectNew,                         // Block all new operations
     CheapOnly { threshold: f64 },      // Only allow ops under threshold
-    CriticalOnly,                      // Only provenance + deadband
+    CriticalOnly,                      // Only provenance + deadband (via allows_operation)
     EmergencyStop,                     // Everything stops
 }
 ```
 
 ```rust
+# use lau_conservation_guard::*;
+# let remaining_budget = 10.0;
 let dg = GracefulDegradation::new(DegradationStrategy::CheapOnly { threshold: 5.0 });
-if dg.should_allow(3.0, remaining_budget) {
+if dg.should_allow(3.0, 100.0) {
     // proceed
 }
 ```
@@ -218,7 +220,8 @@ if dg.should_allow(3.0, remaining_budget) {
 | Method | Description |
 |--------|-------------|
 | `new(strategy)` | Create with a strategy |
-| `should_allow(cost, remaining) → bool` | Check if an operation should be permitted |
+| `should_allow(cost, remaining) → bool` | Cost-only check; false for anything that does not fit, and always false under `CriticalOnly` |
+| `allows_operation(op, cost, remaining) → bool` | The same, and lets `CriticalOnly` pass provenance and deadband operations |
 
 ---
 
@@ -236,17 +239,17 @@ Passing a receipt to `refund()` reverses the spend: decrements `spent`, adjusts 
 
 ### Conservation Invariant
 
-```
+```text
 budget = spent + remaining + wasted
 ```
 
-`remaining` is always `budget − spent − wasted`. `verify_conservation()` checks that these sum correctly (within floating-point epsilon).
+`remaining` is always `budget − spent − wasted`, so that equation cannot fail by itself. `verify_conservation()` checks what can: that the amounts are finite and fit the budget, and that each breakdown adds up to `spent`, within rounding.
 
 ### Autonomy Levels
 
 Autonomy limits are per-room caps keyed by level number:
 
-```rust
+```rust,ignore
 guard.set_autonomy_limit(1, 50.0);  // Level 1: max 50 units per room
 ```
 
@@ -264,17 +267,17 @@ Receipts use a global atomic counter (`AtomicU64`) for unique IDs in the format 
 
 The core invariant is linear:
 
-```
+```text
 budget = spent + remaining + wasted
 ```
 
-This is a tautology by construction — `remaining` is defined as `budget − spent − wasted`. The `verify_conservation()` method exists as a sanity check (e.g., catching floating-point drift or logic errors).
+This is a tautology by construction — `remaining` is defined as `budget − spent − wasted` — so `verify_conservation()` checks the breakdowns below instead.
 
 ### Cost Attribution
 
 Total spend is decomposed along three axes:
 
-```
+```text
 total_spent = Σ (per_room)  = Σ (per_model)  = Σ (per_operation)
 ```
 
@@ -284,13 +287,13 @@ Each axis sums to the same total — they're different views of the same data. T
 - You can see *which model* is expensive
 - You can see *which operation type* is expensive
 
-All three views are always consistent because they're updated atomically in each `spend()` call.
+All three views are updated together by `spend()` and `refund()`. The fields are public, so code that edits them can break the books; `verify_conservation()` reports that.
 
 ### Autonomy Caps
 
-For autonomy level `L` with cap `C_L`, a room `R` can accumulate at most `C_L` total spend:
+For autonomy level `L` with cap `C_L`, `can_afford()` says yes only while room `R` stays within `C_L`:
 
-```
+```text
 room_spent(R, L) ≤ C_L
 ```
 
@@ -300,7 +303,7 @@ This is a linear constraint that prevents any single agent tier from monopolizin
 
 ## Testing
 
-The library includes **51 unit tests** covering:
+The tests cover:
 
 - Basic spend, refund, and remaining calculations
 - Insufficient budget and negative cost rejection

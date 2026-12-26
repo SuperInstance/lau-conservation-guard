@@ -1,8 +1,9 @@
 [package]
 name = "lau-conservation-guard"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Budget enforcement layer for the LAU construct — tracks, verifies, and enforces conservation units"
+description = "In-memory spend and refund ledger with a fixed budget and per-room, per-model and per-operation totals, for the LAU construct"
+exclude = ["AGENT.md", "CLAUDE.md", "memory/"]
 license = "MIT"
 repository = "https://github.com/SuperInstance/lau-conservation-guard"
 
