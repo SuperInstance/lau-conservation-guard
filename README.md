@@ -41,7 +41,7 @@ On top of this, **autonomy levels** let you set spending caps per privilege tier
 
 ```toml
 [dependencies]
-lau-conservation-guard = "0.1"
+lau-conservation-guard = "0.2"
 ```
 
 Or:
